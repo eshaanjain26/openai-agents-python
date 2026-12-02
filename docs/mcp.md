@@ -320,6 +320,33 @@ server = MCPServerStreamableHttp(
 
 If your run context is a Pydantic model, dataclass, or custom class, read the tenant ID with attribute access instead.
 
+### Per-agent credentials: what actually identifies the caller
+
+When several agents share one MCP server, five things that look alike do different jobs. Keep them apart, because only one of them can tell the server which agent is calling.
+
+**1. Static headers identify the application, not the agent.** The `headers` in `params` are fixed for the lifetime of the server object. A `Bearer` token set there is the same token on every call, before and after a handoff. Use static headers for the application's own identity, and do not expect them to distinguish agents.
+
+**2. `tool_meta_resolver` metadata is unsigned and must not drive authorization.** The resolver adds application-supplied labels, such as an agent name, to the per-call `_meta` payload. Those labels are useful for logging and tracing, but the server receives them as plain claims from the client. A server must not authorize from `_meta` values, because any client can write any label there.
+
+**3. Per-request `httpx.Auth` can produce a different credential per call.** `MCPServerStreamableHttp` accepts `params["auth"]`, and an `httpx.Auth` object whose `auth_flow` reads the current agent, for example from a `ContextVar` set in `tool_meta_resolver`, can attach a different token to each request while the server object stays shared. This is observed behavior, not a documented guarantee: the SDK does not promise that context set in the resolver reaches `auth_flow` on every call, so treat it as a pattern to verify against the version you run, not as a contract.
+
+Two limits apply. First, a per-request token only distinguishes callers if the authorization server issues distinguishable tokens. With a single client-credentials identity behind the resolver, the token string is identical on every call, so the SDK can be exactly right and the server still cannot tell the agents apart. The distinction has to live in the token contents, such as `sub`, `aud`, or an explicit agent claim, not in the transport. Second, `httpx.Auth` itself holds no state, but the credential provider behind it usually does, so token caching and refresh behavior belong to that provider and should be checked there.
+
+The shared-server pattern was tested empirically: one shared `MCPServerStreamableHttp` with an `httpx.Auth` reading a `ContextVar` set in `tool_meta_resolver`, 300 calls with 20 concurrent runs on SDK 0.24.0 and 0.26.0, every call carried its own agent's token, with 0 mismatches. The limits of that measurement are stated with it: the tokens were stand-ins, so no identity-provider cost was measured, and cancellation was not tested.
+
+**4. One server object per agent, each with its own credentials.** If the per-request pattern in case 3 is more than you want to rely on, create one `MCPServerStreamableHttp` per agent, each with its own `params` auth or header. Each server then carries only its own agent's credential, using only documented parts of the SDK, and the two undocumented behaviors below do not come into play.
+
+**5. The MCP server must validate the token and enforce authorization itself.** Whichever of the above supplies the credential, the server is responsible for validating the token and for enforcing actor and resource authorization on every call. Nothing on the client side, not a static header, not a `_meta` label, and not a per-request token, replaces that check.
+
+In short: static headers say which application is calling, `_meta` labels say what the client claims about the call, a per-request `Auth` can say which agent is calling only when the tokens themselves differ, a server per agent avoids the question entirely, and the server decides what that agent is allowed to do.
+
+### Silent failures to watch for
+
+Two failure modes in case 3 are silent: the server gets a wrong token, not an error. First, if `.agent` is missing, the resolver falls back to unknown. Second, if the `ContextVar` does not reach `auth_flow`, the request still goes out with the default token. Check for both when a call arrives with the wrong identity and nothing raised.
+
+Two undocumented behaviors sit underneath the case 3 pattern, checked against MCP SDK 2.3.0. The SDK copies the caller context on every send, and at runtime `run_context` is a `ToolContext`, while `MCPToolMetaContext` declares it as `RunContextWrapper`, which has no agent. The pattern works in practice, but it rests on both of these, so verify against the version you run.
+
+
 ### MCP tool outputs: text, images, and other content
 
 When an MCP result uses its content blocks, the SDK forwards text content as text output and maps image content to image-type entries in the tool output. For other MCP content block types, including audio and resource blocks, the SDK forwards a text output whose value is the block's valid JSON serialization. Responses that contain multiple content blocks are forwarded as a list of output items. If `use_structured_content=True` selects a non-empty, non-error `structuredContent` payload, that structured payload takes precedence over these content blocks. Missing or empty structured content falls back to the content blocks.
